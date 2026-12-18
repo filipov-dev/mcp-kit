@@ -1,0 +1,47 @@
+[package]
+name = "mcp-kit"
+description = "Common parts of the filipov-dev MCP servers: profile access, approval of access on macOS, calling tools from the console, the profile TUI."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1"
+dirs = "7.0.0"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
+clap = { version = "4", features = ["derive"] }
+rmcp = { version = "3.12.1", default-features = false, features = ["client", "server", "transport-io"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# SHA-256 токенов доступа HTTP-сервера и их сравнение за постоянное время. Версии — как у серверов.
+sha2 = "0.10.9"
+subtle = "2.6.1"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "rt", "macros"] }
+toml = "1.2.0"
+# Атомарная запись реестров агентов и групп (`agents.toml`, `groups.toml`): временный
+# файл рядом и переименование.
+tempfile = "3"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+# Системное хранилище для одобренной политики профиля (`approval::policy`) в Linux и
+# Windows. Набор возможностей — как у серверов: Secret Service в Linux через zbus на чистом
+# Rust (бинарник собирается под musl, синхронный API можно звать внутри tokio-рантайма),
+# Credential Manager в Windows. На macOS — `security-framework` (см. ниже).
+keyring = { version = "3.6.3", features = ["windows-native", "async-secret-service", "async-io", "crypto-rust"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+robius-authentication = "0.3.1"
+# Записи одобрений в Keychain без системных окон (`approval::keychain`): `keyring` не умеет
+# запрещать окна и читает значение записи перед удалением. Та же версия, что у `keyring`
+# с `apple-native` в серверах.
+security-framework = "3"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "rt", "macros", "rt-multi-thread"] }

@@ -1,0 +1,60 @@
+# Тег v*: зеркало релиза в SourceCraft (filipov-dev/mcp-kit).
+# Этот репозиторий основной; SourceCraft — зеркало: то же дерево и тот же тег
+# пушатся без force, атомарно. Повторный запуск — no-op: если тег уже есть
+# в зеркале, ничего не меняется.
+name: mirror-sourcecraft
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Push релиза в зеркало SourceCraft
+        env:
+          PUBLIC_REPO_TOKEN: ${{ secrets.PUBLIC_REPO_TOKEN }}
+          MIRROR_REPO_URL: https://git.sourcecraft.dev/filipov-dev/mcp-kit.git
+        run: |
+          set -euo pipefail
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+          # SourceCraft принимает персональный токен как пароль при любом имени
+          # пользователя. Помощник читает токен из окружения процесса: в URL,
+          # файлах и аргументах процессов его нет.
+          cat > "$WORK/askpass.sh" <<'ASKPASS'
+          #!/bin/sh
+          case "$1" in
+            Username*) printf '%s\n' "release-bot" ;;
+            *) printf '%s\n' "$PUBLIC_REPO_TOKEN" ;;
+          esac
+          ASKPASS
+          chmod 0700 "$WORK/askpass.sh"
+          export GIT_ASKPASS="$WORK/askpass.sh" GIT_TERMINAL_PROMPT=0
+          git_pub() {
+            git -c credential.helper= -c core.hooksPath=/dev/null \
+              -c commit.gpgsign=false -c tag.gpgsign=false "$@"
+          }
+          if git_pub ls-remote --tags "$MIRROR_REPO_URL" "refs/tags/$GITHUB_REF_NAME" | grep -q .; then
+            echo "==> Тег $GITHUB_REF_NAME уже есть в зеркале, ничего не делаю"
+            exit 0
+          fi
+          git_pub clone --quiet "$MIRROR_REPO_URL" "$WORK/mirror" 2>&1 \
+            | grep -v 'cloned an empty repository' >&2 || true
+          [ -d "$WORK/mirror/.git" ] || { echo "не удалось клонировать $MIRROR_REPO_URL"; exit 1; }
+          find "$WORK/mirror" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+          # Дерево checkout — это и есть релизный экспорт; .git не переносится.
+          tar --exclude=./.git -cf - . | tar -xf - -C "$WORK/mirror"
+          git_pub -C "$WORK/mirror" add --all
+          git_pub -C "$WORK/mirror" commit --quiet --allow-empty --no-verify -m "Release $GITHUB_REF_NAME"
+          git_pub -C "$WORK/mirror" tag -a "$GITHUB_REF_NAME" -m "Release $GITHUB_REF_NAME"
+          git_pub -C "$WORK/mirror" push --atomic --quiet origin \
+            "refs/heads/main:refs/heads/main" \
+            "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          echo "==> Зеркало обновлено: $MIRROR_REPO_URL"
