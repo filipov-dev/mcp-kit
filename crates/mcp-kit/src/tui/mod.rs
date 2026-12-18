@@ -123,6 +123,11 @@ pub trait ServiceAdapter {
     /// `profiles.toml`. Ответ и ошибка показываются в окне: если из записи ушли флаги,
     /// перечислите их ([`crate::removed::describe`]).
     fn reregister(&self, registration: &Registration) -> Result<String, String>;
+    /// Применяет ли сервер изменения настроек и прав живому процессу (без
+    /// перезапуска MCP-клиента). Влияет только на тексты статусов TUI.
+    fn applies_live(&self) -> bool {
+        false
+    }
     /// Переименовывает профиль `old` в `new`: настройки, ключ в хранилище, одобренные
     /// права и всё, что привязано к имени. Регистрации в клиентах лучше обновить здесь
     /// же; сообщение в ответе показывается после переименования. По умолчанию — не
@@ -336,9 +341,12 @@ pub async fn execute<A: ServiceAdapter>(adapter: &A, app: &mut App, command: Com
                     reload(adapter, app);
                     let agents = adapter.agents(&profile);
                     load_agents(adapter, app, &profile, agents);
-                    app.set_status(format!(
-                        "groups of `{agent}` saved: restart the MCP client to apply"
-                    ));
+                    let tail = if adapter.applies_live() {
+                        "the running server applies them on its next call"
+                    } else {
+                        "restart the MCP client to apply"
+                    };
+                    app.set_status(format!("groups of `{agent}` saved: {tail}"));
                 }
                 // Отказ владельца или ошибка хранилища: действуют прежние связки.
                 Err(err) => app.set_status(format!("not saved, the previous agents apply: {err}")),
@@ -442,8 +450,13 @@ fn save_config<A: ServiceAdapter>(
         };
         adapter.save_config(profile, &config)
     })?;
+    let tail = if adapter.applies_live() {
+        "the running server applies them on its next call"
+    } else {
+        "restart the MCP client to use them"
+    };
     Ok(format!(
-        "settings of `{profile}` saved{}: {}. Restart the MCP client to use them",
+        "settings of `{profile}` saved{}: {}. {tail}",
         if saved.prompted {
             " and approved on this Mac"
         } else {
