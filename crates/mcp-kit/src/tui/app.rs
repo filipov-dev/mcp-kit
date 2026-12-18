@@ -120,6 +120,7 @@ pub enum Command {
     },
     /// Содержимое группы для вкладки Groups.
     LoadGroup {
+        profile: String,
         name: String,
     },
     /// Сохраняет содержимое группы: пары «ключ — значение» из черновика строк.
@@ -177,6 +178,16 @@ pub enum Input {
         name: String,
         key: String,
         text: String,
+    },
+    /// Чеклист мультивыбора строки группы (`multi`): `options` — варианты,
+    /// `checked` — отмечен ли вариант с тем же индексом, `cursor` — позиция.
+    /// `Enter` записывает выбранные через запятую в значение строки.
+    GroupChoices {
+        name: String,
+        key: String,
+        options: Vec<String>,
+        checked: Vec<bool>,
+        cursor: usize,
     },
 }
 
@@ -311,9 +322,14 @@ impl App {
             output: None,
             output_scroll: 0,
             input: None,
-            status: "↑↓ profile · Tab tab · → details · q quit".into(),
+            status: Self::PROFILES_HINT.into(),
         }
     }
+
+    /// Подсказка списка профилей: клавиши, которые работают на вкладке Profile
+    /// при фокусе списка. Возвращается в строку состояния при выходе из деталей.
+    pub const PROFILES_HINT: &str =
+        "↑↓ profile · Tab tab · → details · R rename · D delete · q quit";
 
     /// Загружает профили. `verify` проверяет одобрение прав профиля.
     pub fn load(
@@ -604,6 +620,10 @@ impl App {
                     return self.handle_tab_key(key);
                 }
                 self.focus = Focus::Profiles;
+                if self.tab == Tab::Overview {
+                    // Вернулись в список профилей: возвращаем и его подсказку.
+                    self.status = Self::PROFILES_HINT.into();
+                }
             }
             KeyCode::Up | KeyCode::Char('k') => return self.move_selection(-1),
             KeyCode::Down | KeyCode::Char('j') => return self.move_selection(1),
@@ -895,7 +915,10 @@ impl App {
                 self.group_rows = None;
                 self.group_row_selected = 0;
                 match self.selected_group_name() {
-                    Some(name) => Command::LoadGroup { name },
+                    Some(name) => Command::LoadGroup {
+                        profile: self.current_name().unwrap_or_default(),
+                        name,
+                    },
                     None => Command::None,
                 }
             }
@@ -921,9 +944,36 @@ impl App {
                 let Some(row) = rows.get(self.group_row_selected) else {
                     return Command::None;
                 };
+                let name = self.selected_group_name().unwrap_or_default();
+                if row.multi {
+                    // Чеклист мультивыбора по допустимым значениям строки.
+                    if row.choices.is_empty() {
+                        self.status = format!("nothing to choose for `{}`", row.key);
+                        return Command::None;
+                    }
+                    let selected: Vec<&str> = row
+                        .value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|item| !item.is_empty())
+                        .collect();
+                    let checked: Vec<bool> = row
+                        .choices
+                        .iter()
+                        .map(|choice| selected.contains(&choice.as_str()))
+                        .collect();
+                    self.status = "Space toggle · Enter apply · Esc discard".into();
+                    self.input = Some(Input::GroupChoices {
+                        name,
+                        key: row.key.clone(),
+                        options: row.choices.clone(),
+                        checked,
+                        cursor: 0,
+                    });
+                    return Command::None;
+                }
                 if row.choices.is_empty() {
                     // Текстовый ввод: текущее значение — начальный текст.
-                    let name = self.selected_group_name().unwrap_or_default();
                     self.status = "Enter apply · Esc cancel".into();
                     self.input = Some(Input::GroupValue {
                         name,
@@ -1199,6 +1249,72 @@ impl App {
                         name,
                         key: row_key,
                         text,
+                    })
+                }
+            },
+            Input::GroupChoices {
+                name,
+                key: row_key,
+                options,
+                mut checked,
+                mut cursor,
+            } => match key.code {
+                KeyCode::Esc | KeyCode::Left => self.status = "changes discarded".into(),
+                KeyCode::Char(' ') => {
+                    if let Some(flag) = checked.get_mut(cursor) {
+                        *flag = !*flag;
+                    }
+                    self.status = "Space toggle · Enter apply · Esc discard".into();
+                    self.input = Some(Input::GroupChoices {
+                        name,
+                        key: row_key,
+                        options,
+                        checked,
+                        cursor,
+                    });
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    cursor = cursor.saturating_sub(1);
+                    self.status = "Space toggle · Enter apply · Esc discard".into();
+                    self.input = Some(Input::GroupChoices {
+                        name,
+                        key: row_key,
+                        options,
+                        checked,
+                        cursor,
+                    });
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if cursor + 1 < checked.len() {
+                        cursor += 1;
+                    }
+                    self.status = "Space toggle · Enter apply · Esc discard".into();
+                    self.input = Some(Input::GroupChoices {
+                        name,
+                        key: row_key,
+                        options,
+                        checked,
+                        cursor,
+                    });
+                }
+                KeyCode::Enter => {
+                    let value = options
+                        .iter()
+                        .zip(&checked)
+                        .filter(|(_, picked)| **picked)
+                        .map(|(option, _)| option.clone())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    // Записывает в черновик и ставит «unsaved changes · s save».
+                    self.set_group_value(&row_key, value);
+                }
+                _ => {
+                    self.input = Some(Input::GroupChoices {
+                        name,
+                        key: row_key,
+                        options,
+                        checked,
+                        cursor,
                     })
                 }
             },
@@ -1552,6 +1668,17 @@ mod tests {
     }
 
     #[test]
+    fn the_profiles_hint_lists_rename_delete_and_returns_from_details() {
+        let mut app = app();
+        assert!(app.status.contains("R rename · D delete"), "{}", app.status);
+        // Возврат из деталей в список профилей возвращает и подсказку.
+        app.focus = Focus::Details;
+        app.status = "saved".into();
+        app.handle_key(key(KeyCode::Left));
+        assert_eq!(app.status, App::PROFILES_HINT);
+    }
+
+    #[test]
     fn only_stdio_entries_are_registered_again() {
         let entry = |args: &[&str]| {
             let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
@@ -1773,6 +1900,7 @@ mod tests {
                 key: "level".into(),
                 value: "read".into(),
                 choices: vec!["read".into(), "write".into(), "destructive".into()],
+                multi: false,
             }],
         );
         assert_eq!(app.group_row_selected, 0);
@@ -1783,6 +1911,7 @@ mod tests {
                 key: "level".into(),
                 value: "write".into(),
                 choices: vec![],
+                multi: false,
             }],
         );
         assert_eq!(app.group_rows.as_ref().unwrap()[0].value, "read");
@@ -1800,11 +1929,13 @@ mod tests {
                     key: "level".into(),
                     value: "read".into(),
                     choices: vec!["read".into(), "write".into(), "destructive".into()],
+                    multi: false,
                 },
                 GroupRow {
                     key: "toolsets".into(),
                     value: String::new(),
                     choices: vec![],
+                    multi: false,
                 },
             ],
         );
@@ -1836,6 +1967,62 @@ mod tests {
                 ],
             }
         );
+    }
+
+    #[test]
+    fn a_multi_row_opens_the_checklist_and_applies_the_picked_values() {
+        let mut app = agents_app();
+        app.handle_key(key(KeyCode::Char('3')));
+        app.handle_key(key(KeyCode::Right));
+        app.set_group_rows(
+            "default",
+            vec![GroupRow {
+                key: "toolsets".into(),
+                value: "pages".into(),
+                choices: vec!["all".into(), "pages".into(), "grids".into()],
+                multi: true,
+            }],
+        );
+        // Enter открывает чеклист: отмечено то, что уже в значении строки.
+        app.handle_key(key(KeyCode::Enter));
+        let Some(Input::GroupChoices {
+            options,
+            checked,
+            cursor,
+            ..
+        }) = &app.input
+        else {
+            panic!("{:?}", app.input);
+        };
+        assert_eq!(options, &["all", "pages", "grids"]);
+        assert_eq!(checked, &[false, true, false]);
+        assert_eq!(*cursor, 0);
+        // Esc — отмена, черновик не тронут.
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.input.is_none());
+        assert_eq!(app.group_rows.as_ref().unwrap()[0].value, "pages");
+        // Снова открыть, курсор на grids, отметить, подтвердить.
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.input.is_none());
+        assert_eq!(app.group_rows.as_ref().unwrap()[0].value, "pages,grids");
+        assert!(app.status.contains("unsaved"), "{}", app.status);
+        // Пустые варианты: выбирать нечего, чеклист не открывается.
+        app.set_group_rows(
+            "default",
+            vec![GroupRow {
+                key: "exclude".into(),
+                value: String::new(),
+                choices: vec![],
+                multi: true,
+            }],
+        );
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.input.is_none());
+        assert!(app.status.contains("nothing to choose"), "{}", app.status);
     }
 
     #[test]
@@ -1872,7 +2059,10 @@ mod tests {
         app.handle_key(key(KeyCode::Char(']')));
         assert!(matches!(
             app.handle_key(key(KeyCode::Char(']'))),
-            Command::LoadGroup { ref name } if name == "news"
+            Command::LoadGroup {
+                        ref profile,
+                        ref name,
+                    } if profile == "default" && name == "news"
         ));
     }
 

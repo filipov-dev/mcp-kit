@@ -70,10 +70,13 @@ pub struct GroupTab {
 pub struct GroupRow {
     /// Ключ строки (`level`, `toolsets`).
     pub key: String,
-    /// Текущее значение.
+    /// Текущее значение; у мультивыбора — выбранные значения через запятую.
     pub value: String,
     /// Допустимые значения: `Enter` циклит их. Пусто — строка вводится текстом.
     pub choices: Vec<String>,
+    /// Мультивыбор: `Enter` открывает чеклист по `choices`, значение — выбранные
+    /// через запятую. Цикл и текстовый ввод для такой строки не используются.
+    pub multi: bool,
 }
 
 /// Сервисная часть TUI. Методы с сетью — асинхронные: TUI показывает «checking…» и ждёт.
@@ -183,9 +186,10 @@ pub trait ServiceAdapter {
         Err("not supported".into())
     }
     /// Содержимое группы для вкладки Groups: строки «ключ — значение» с допустимыми
-    /// значениями.
-    fn load_group(&self, name: &str) -> Result<Vec<GroupRow>, String> {
-        let _ = name;
+    /// значениями. Профиль нужен для выбора из его данных (например, пути
+    /// `allow_path` этого профиля как варианты мультивыбора).
+    fn load_group(&self, profile: &str, name: &str) -> Result<Vec<GroupRow>, String> {
+        let _ = (profile, name);
         Err("not supported".into())
     }
     /// Сохраняет содержимое группы: пары «ключ — значение» из черновика строк.
@@ -377,7 +381,7 @@ pub async fn execute<A: ServiceAdapter>(adapter: &A, app: &mut App, command: Com
             }
             Err(err) => app.set_status(format!("not deleted: {err}")),
         },
-        Command::LoadGroup { name } => match adapter.load_group(&name) {
+        Command::LoadGroup { profile, name } => match adapter.load_group(&profile, &name) {
             Ok(rows) => app.set_group_rows(&name, rows),
             Err(err) => app.set_status(format!("cannot load the group `{name}`: {err}")),
         },
@@ -387,7 +391,8 @@ pub async fn execute<A: ServiceAdapter>(adapter: &A, app: &mut App, command: Com
                     app.set_status(format!("group `{name}` saved"));
                     // Признак «содержимое сохранено» и строки перечитываются.
                     app.set_groups(adapter.groups());
-                    if let Ok(rows) = adapter.load_group(&name) {
+                    let profile = app.current_name().unwrap_or_default();
+                    if let Ok(rows) = adapter.load_group(&profile, &name) {
                         app.set_group_rows(&name, rows);
                     }
                 }
@@ -414,7 +419,8 @@ fn load_group_rows<A: ServiceAdapter>(adapter: &A, app: &mut App) {
     let Some(name) = app.selected_group_name() else {
         return;
     };
-    match adapter.load_group(&name) {
+    let profile = app.current_name().unwrap_or_default();
+    match adapter.load_group(&profile, &name) {
         Ok(rows) => app.set_group_rows(&name, rows),
         Err(err) => app.set_status(format!("cannot load the group `{name}`: {err}")),
     }
@@ -676,13 +682,14 @@ mod tests {
             Ok("; still registered: wiki".into())
         }
 
-        fn load_group(&self, name: &str) -> Result<Vec<GroupRow>, String> {
-            self.call(format!("load_group {name}"));
+        fn load_group(&self, profile: &str, name: &str) -> Result<Vec<GroupRow>, String> {
+            self.call(format!("load_group {profile} {name}"));
             Ok(self.rows.borrow().get(name).cloned().unwrap_or_else(|| {
                 vec![GroupRow {
                     key: "level".into(),
                     value: "read".into(),
                     choices: vec!["read".into(), "write".into(), "destructive".into()],
+                    multi: false,
                 }]
             }))
         }
@@ -693,6 +700,7 @@ mod tests {
                 .iter()
                 .map(|(key, value)| GroupRow {
                     key: key.clone(),
+                    multi: false,
                     value: value.clone(),
                     choices: if key == "level" {
                         vec!["read".into(), "write".into(), "destructive".into()]
@@ -831,7 +839,7 @@ mod tests {
         execute(&adapter, &mut app, Command::LoadGroups).await;
         let groups = app.groups.as_ref().unwrap().as_ref().unwrap();
         assert_eq!(groups.len(), 2);
-        assert_eq!(adapter.calls(), ["load_group default"]);
+        assert_eq!(adapter.calls(), ["load_group default default"]);
         assert_eq!(app.group_rows.as_ref().unwrap()[0].key, "level");
 
         // Содержимое выбранной группы перечитывается по имени.
@@ -839,11 +847,12 @@ mod tests {
             &adapter,
             &mut app,
             Command::LoadGroup {
+                profile: "default".into(),
                 name: "news".into(),
             },
         )
         .await;
-        assert!(adapter.calls().contains(&"load_group news".into()));
+        assert!(adapter.calls().contains(&"load_group default news".into()));
     }
 
     #[tokio::test]
@@ -860,7 +869,10 @@ mod tests {
             },
         )
         .await;
-        assert_eq!(adapter.calls(), ["add_group work", "load_group work"]);
+        assert_eq!(
+            adapter.calls(),
+            ["add_group work", "load_group default work"]
+        );
         assert_eq!(app.selected_group_name().as_deref(), Some("work"));
         assert_eq!(app.group_rows.as_ref().unwrap()[0].key, "level");
         assert!(app.status.contains("created"), "{}", app.status);

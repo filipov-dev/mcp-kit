@@ -516,6 +516,34 @@ fn draw_groups(frame: &mut Frame<'_>, app: &App, area: Rect) {
             frame.render_widget(Paragraph::new(bar), bar_area);
         }
     }
+    // Чеклист мультивыбора: строки сверху, варианты снизу.
+    let choices = match &app.input {
+        Some(Input::GroupChoices {
+            options,
+            checked,
+            cursor,
+            ..
+        }) => Some((options, checked, *cursor)),
+        _ => None,
+    };
+    let rows_area = if let Some((options, checked, cursor)) = &choices {
+        let [rows_area, choices_area] =
+            Layout::vertical([Constraint::Min(1), Constraint::Min(1)]).areas(rows_area);
+        let lines: Vec<Line<'static>> = options
+            .iter()
+            .enumerate()
+            .map(|(index, option)| {
+                let picked = checked.get(index).copied().unwrap_or(false);
+                let mark = if picked { "[x]" } else { "[ ]" };
+                let caret = if index == *cursor { "› " } else { "  " };
+                Line::from(format!("{caret}{mark} {option}"))
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines), choices_area);
+        rows_area
+    } else {
+        rows_area
+    };
     match &app.group_rows {
         None => frame.render_widget(Paragraph::new("loading…"), rows_area),
         Some(rows) => {
@@ -531,17 +559,28 @@ fn draw_groups(frame: &mut Frame<'_>, app: &App, area: Rect) {
             );
         }
     }
-    frame.render_widget(
-        Line::from("[ ] group · Enter cycle · n new group · D delete · s save group").dim(),
-        help_area,
-    );
+    let help = if choices.is_some() {
+        "Space toggle · Enter apply · Esc discard"
+    } else {
+        "[ ] group · Enter cycle · n new group · D delete · s save group"
+    };
+    frame.render_widget(Line::from(help).dim(), help_area);
 }
 
 /// Строка содержимого группы: допустимые значения показываются целиком, выбранное
 /// выделено.
 fn group_row_item(row: &GroupRow) -> ListItem<'static> {
     let label = Span::from(format!("{:<22}", row.key)).dim();
-    if row.choices.is_empty() {
+    if row.multi {
+        // Мультивыбор: выбранные через запятую (чеклист открывается Enter);
+        // перечислять все варианты в строке — слишком шумно.
+        let value = if row.value.is_empty() {
+            "-".to_owned()
+        } else {
+            row.value.clone()
+        };
+        ListItem::new(Line::from(vec![label, Span::from(value)]))
+    } else if row.choices.is_empty() {
         let value = if row.value.is_empty() {
             "-".to_owned()
         } else {
@@ -665,10 +704,11 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
             Span::from(text.clone()),
             Span::from("▏"),
         ]),
-        // Подтверждения показываются строкой состояния: вопрос уже в статусе.
-        Some(Input::ConfirmDestructive { .. }) | Some(Input::DeleteProfile { .. }) | None => {
-            Line::from(format!(" {}", app.status)).dim()
-        }
+        // Подтверждения и чеклист показываются строкой состояния: вопрос уже в статусе.
+        Some(Input::ConfirmDestructive { .. })
+        | Some(Input::DeleteProfile { .. })
+        | Some(Input::GroupChoices { .. })
+        | None => Line::from(format!(" {}", app.status)).dim(),
     };
     frame.render_widget(line, area);
 }
@@ -881,11 +921,13 @@ mod tests {
                     key: "level".into(),
                     value: "read".into(),
                     choices: vec!["read".into(), "write".into(), "destructive".into()],
+                    multi: false,
                 },
                 GroupRow {
                     key: "toolsets".into(),
                     value: "pages".into(),
                     choices: Vec::new(),
+                    multi: false,
                 },
             ],
         );
@@ -901,6 +943,53 @@ mod tests {
         assert!(screen.contains("pages"), "{screen}");
         assert!(screen.contains("n new group"), "{screen}");
         assert!(screen.contains("s save group"), "{screen}");
+    }
+
+    #[test]
+    fn groups_tab_shows_the_choices_checklist_when_open() {
+        let mut app = App::new("x-mcp", "X", crate::tui::editor::tests::spec());
+        app.load(
+            Ok(vec![ProfileView {
+                name: "default".into(),
+                config: ProfileConfig::default(),
+                fields: Vec::new(),
+            }]),
+            |_, access| {
+                Ok(Verified {
+                    configured: access.clone(),
+                    effective: access.clone(),
+                    state: ApprovalState::NotRequired,
+                })
+            },
+            Found::default(),
+        );
+        app.set_groups(Ok(vec![group("default")]));
+        app.set_group_rows(
+            "default",
+            vec![GroupRow {
+                key: "toolsets".into(),
+                value: "pages".into(),
+                choices: vec!["all".into(), "pages".into(), "grids".into()],
+                multi: true,
+            }],
+        );
+        app.tab = Tab::Groups;
+        app.focus = Focus::Details;
+        app.input = Some(Input::GroupChoices {
+            name: "default".into(),
+            key: "toolsets".into(),
+            options: vec!["all".into(), "pages".into(), "grids".into()],
+            checked: vec![false, true, false],
+            cursor: 1,
+        });
+        let screen = render(&app);
+        assert!(screen.contains("[x] pages"), "{screen}");
+        assert!(screen.contains("[ ] all"), "{screen}");
+        assert!(screen.contains("[ ] grids"), "{screen}");
+        assert!(screen.contains("Space toggle"), "{screen}");
+        // Строка-мультивыбор без перечисления всех вариантов в строке.
+        assert!(screen.contains("toolsets"), "{screen}");
+        assert!(!screen.contains(" [all] "), "{screen}");
     }
 
     #[test]
