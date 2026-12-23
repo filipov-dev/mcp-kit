@@ -13,7 +13,10 @@ permissions:
 
 jobs:
   mirror:
-    runs-on: ubuntu-latest
+    # ВРЕМЕННО отключено: SourceCraft-зеркала заморожены до починки
+    # windows self-hosted раннера.
+    if: false
+    runs-on: [self-hosted, LINUX]
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4

@@ -922,12 +922,14 @@ mod tests {
                     value: "read".into(),
                     choices: vec!["read".into(), "write".into(), "destructive".into()],
                     multi: false,
+                    dynamic: false,
                 },
                 GroupRow {
                     key: "toolsets".into(),
                     value: "pages".into(),
                     choices: Vec::new(),
                     multi: false,
+                    dynamic: false,
                 },
             ],
         );
@@ -971,6 +973,7 @@ mod tests {
                 value: "pages".into(),
                 choices: vec!["all".into(), "pages".into(), "grids".into()],
                 multi: true,
+                dynamic: false,
             }],
         );
         app.tab = Tab::Groups;

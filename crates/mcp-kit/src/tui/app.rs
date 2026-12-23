@@ -128,6 +128,13 @@ pub enum Command {
         name: String,
         values: Vec<(String, String)>,
     },
+    /// Живые варианты строки группы: адаптер опрашивает источник в момент `Enter`
+    /// (например, дерево страниц для `exclude paths`).
+    LoadGroupChoices {
+        profile: String,
+        name: String,
+        key: String,
+    },
 }
 
 /// Текст строки состояния, пока команда выполняется.
@@ -151,6 +158,7 @@ pub fn busy_message(command: &Command) -> String {
         Command::AddGroup { .. } => "adding the group…".into(),
         Command::DeleteGroup { .. } => "deleting the group…".into(),
         Command::LoadGroup { .. } => "loading the group…".into(),
+        Command::LoadGroupChoices { key, .. } => format!("fetching the choices for `{key}`…"),
         Command::SaveGroup { .. } => "saving the group…".into(),
         Command::Reload => "reloading…".into(),
         Command::None | Command::Quit => String::new(),
@@ -398,6 +406,66 @@ impl App {
             self.group_rows = Some(rows);
             self.clamp();
         }
+    }
+
+    /// Открывает чеклист живых вариантов строки `key` группы `name`. Сохранённые
+    /// значения, которых в живом списке уже нет, остаются видимыми: их можно снять.
+    pub fn set_group_choices(
+        &mut self,
+        name: &str,
+        key: &str,
+        result: Result<Vec<String>, String>,
+    ) {
+        // Группа сменилась, пока варианты грузились: чужой чеклист не открываем.
+        if self.selected_group_name().as_deref() != Some(name) {
+            return;
+        }
+        let (row_key, row_value) = {
+            let Some(rows) = &self.group_rows else {
+                return;
+            };
+            let Some(row) = rows.iter().find(|row| row.key == key) else {
+                return;
+            };
+            (row.key.clone(), row.value.clone())
+        };
+        let mut options = match result {
+            Ok(options) => options,
+            Err(err) => {
+                self.status = format!("cannot fetch choices: {err}");
+                return;
+            }
+        };
+        for item in row_value
+            .split(',')
+            .map(str::trim)
+            .filter(|i| !i.is_empty())
+        {
+            if !options.iter().any(|option| option == item) {
+                options.push(item.to_owned());
+            }
+        }
+        if options.is_empty() {
+            self.status = format!("nothing to choose for `{row_key}`");
+            return;
+        }
+        let selected: Vec<&str> = row_value
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .collect();
+        let checked: Vec<bool> = options
+            .iter()
+            .map(|choice| selected.contains(&choice.as_str()))
+            .collect();
+        self.status = "Space toggle · Enter apply · Esc discard".into();
+        self.input = Some(Input::GroupChoices {
+            name: name.to_owned(),
+            key: row_key,
+            options,
+            checked,
+            cursor: 0,
+        });
     }
 
     fn agents_len(&self) -> usize {
@@ -945,6 +1013,14 @@ impl App {
                     return Command::None;
                 };
                 let name = self.selected_group_name().unwrap_or_default();
+                if row.dynamic {
+                    // Живые варианты: адаптер опрашивает источник прямо сейчас.
+                    return Command::LoadGroupChoices {
+                        profile: self.current_name().unwrap_or_default(),
+                        name,
+                        key: row.key.clone(),
+                    };
+                }
                 if row.multi {
                     // Чеклист мультивыбора по допустимым значениям строки.
                     if row.choices.is_empty() {
@@ -1901,6 +1977,7 @@ mod tests {
                 value: "read".into(),
                 choices: vec!["read".into(), "write".into(), "destructive".into()],
                 multi: false,
+                dynamic: false,
             }],
         );
         assert_eq!(app.group_row_selected, 0);
@@ -1912,6 +1989,7 @@ mod tests {
                 value: "write".into(),
                 choices: vec![],
                 multi: false,
+                dynamic: false,
             }],
         );
         assert_eq!(app.group_rows.as_ref().unwrap()[0].value, "read");
@@ -1930,12 +2008,14 @@ mod tests {
                     value: "read".into(),
                     choices: vec!["read".into(), "write".into(), "destructive".into()],
                     multi: false,
+                    dynamic: false,
                 },
                 GroupRow {
                     key: "toolsets".into(),
                     value: String::new(),
                     choices: vec![],
                     multi: false,
+                    dynamic: false,
                 },
             ],
         );
@@ -1970,6 +2050,69 @@ mod tests {
     }
 
     #[test]
+    fn a_dynamic_row_asks_the_adapter_for_live_choices() {
+        let mut app = agents_app();
+        app.handle_key(key(KeyCode::Char('3')));
+        app.handle_key(key(KeyCode::Right));
+        app.set_group_rows(
+            "default",
+            vec![GroupRow {
+                key: "exclude paths".into(),
+                value: "docs/old".into(),
+                choices: vec![],
+                multi: true,
+                dynamic: true,
+            }],
+        );
+        // Enter на живой строке не открывает чеклист, а просит адаптер.
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Command::LoadGroupChoices {
+                profile: "default".into(),
+                name: "default".into(),
+                key: "exclude paths".into(),
+            }
+        );
+        assert!(app.input.is_none());
+    }
+
+    #[test]
+    fn group_choices_open_with_saved_values_kept_and_marked() {
+        let mut app = agents_app();
+        app.handle_key(key(KeyCode::Char('3')));
+        app.handle_key(key(KeyCode::Right));
+        app.set_group_rows(
+            "default",
+            vec![GroupRow {
+                key: "exclude paths".into(),
+                value: "docs/old".into(),
+                choices: vec![],
+                multi: true,
+                dynamic: true,
+            }],
+        );
+        // Живой список пришёл: сохранённое, чего в нём нет, добавлено и отмечено.
+        app.set_group_choices(
+            "default",
+            "exclude paths",
+            Ok(vec!["docs/fresh".into(), "docs/kept".into()]),
+        );
+        let Some(Input::GroupChoices {
+            options, checked, ..
+        }) = &app.input
+        else {
+            panic!("{:?}", app.input);
+        };
+        assert_eq!(options, &["docs/fresh", "docs/kept", "docs/old"]);
+        assert_eq!(checked, &[false, false, true]);
+        // Сбой загрузки: чеклист не открыт, причина в статусе.
+        app.handle_key(key(KeyCode::Esc));
+        app.set_group_choices("default", "exclude paths", Err("offline".into()));
+        assert!(app.input.is_none());
+        assert!(app.status.contains("offline"), "{}", app.status);
+    }
+
+    #[test]
     fn a_multi_row_opens_the_checklist_and_applies_the_picked_values() {
         let mut app = agents_app();
         app.handle_key(key(KeyCode::Char('3')));
@@ -1981,6 +2124,7 @@ mod tests {
                 value: "pages".into(),
                 choices: vec!["all".into(), "pages".into(), "grids".into()],
                 multi: true,
+                dynamic: false,
             }],
         );
         // Enter открывает чеклист: отмечено то, что уже в значении строки.
@@ -2018,6 +2162,7 @@ mod tests {
                 value: String::new(),
                 choices: vec![],
                 multi: true,
+                dynamic: false,
             }],
         );
         app.handle_key(key(KeyCode::Enter));

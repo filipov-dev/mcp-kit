@@ -77,6 +77,10 @@ pub struct GroupRow {
     /// Мультивыбор: `Enter` открывает чеклист по `choices`, значение — выбранные
     /// через запятую. Цикл и текстовый ввод для такой строки не используются.
     pub multi: bool,
+    /// Варианты строки живые: `Enter` спрашивает адаптер
+    /// ([`ServiceAdapter::group_choices`]) — например, актуальные пути страниц
+    /// для `exclude paths`. Статические `choices` у такой строки не используются.
+    pub dynamic: bool,
 }
 
 /// Сервисная часть TUI. Методы с сетью — асинхронные: TUI показывает «checking…» и ждёт.
@@ -118,6 +122,17 @@ pub trait ServiceAdapter {
         tool: &str,
         arguments: JsonObject,
     ) -> impl Future<Output = Result<CallToolResult, String>>;
+    /// Живые варианты для строки `key` группы `name`: источник опрашивается в момент
+    /// `Enter` (например, дерево страниц для `exclude paths` — новые страницы
+    /// появляются без перелогина). По умолчанию — не поддерживается.
+    fn group_choices(
+        &self,
+        _profile: &str,
+        _name: &str,
+        _key: &str,
+    ) -> impl Future<Output = Result<Vec<String>, String>> {
+        async { Err("not supported".into()) }
+    }
     /// Регистрирует профиль в клиенте заново с [`Registration::repaired_args`].
     /// Только для записей [`Registration::is_stdio_serve`]; профиля может и не быть в
     /// `profiles.toml`. Ответ и ошибка показываются в окне: если из записи ушли флаги,
@@ -393,6 +408,14 @@ pub async fn execute<A: ServiceAdapter>(adapter: &A, app: &mut App, command: Com
             Ok(rows) => app.set_group_rows(&name, rows),
             Err(err) => app.set_status(format!("cannot load the group `{name}`: {err}")),
         },
+        Command::LoadGroupChoices { profile, name, key } => {
+            let result = adapter.group_choices(&profile, &name, &key).await;
+            match &result {
+                Ok(options) => app.set_status(format!("{} choices", options.len())),
+                Err(err) => app.set_status(format!("cannot fetch choices: {err}")),
+            }
+            app.set_group_choices(&name, &key, result);
+        }
         Command::SaveGroup { name, values } => {
             match adapter.save_group(&name, &values) {
                 Ok(()) => {
@@ -703,6 +726,7 @@ mod tests {
                     value: "read".into(),
                     choices: vec!["read".into(), "write".into(), "destructive".into()],
                     multi: false,
+                    dynamic: false,
                 }]
             }))
         }
@@ -714,6 +738,7 @@ mod tests {
                 .map(|(key, value)| GroupRow {
                     key: key.clone(),
                     multi: false,
+                    dynamic: false,
                     value: value.clone(),
                     choices: if key == "level" {
                         vec!["read".into(), "write".into(), "destructive".into()]
