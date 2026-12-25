@@ -516,7 +516,9 @@ fn draw_groups(frame: &mut Frame<'_>, app: &App, area: Rect) {
             frame.render_widget(Paragraph::new(bar), bar_area);
         }
     }
-    // Чеклист мультивыбора: строки сверху, варианты снизу.
+    // Чеклист мультивыбора: строки группы сжимаются до нужной высоты, варианты
+    // занимают остальное место и прокручиваются к курсору (список может быть
+    // длиннее экрана — дерево страниц).
     let choices = match &app.input {
         Some(Input::GroupChoices {
             options,
@@ -527,19 +529,22 @@ fn draw_groups(frame: &mut Frame<'_>, app: &App, area: Rect) {
         _ => None,
     };
     let rows_area = if let Some((options, checked, cursor)) = &choices {
+        let rows_height = app.group_rows.as_ref().map_or(1, Vec::len) as u16;
         let [rows_area, choices_area] =
-            Layout::vertical([Constraint::Min(1), Constraint::Min(1)]).areas(rows_area);
-        let lines: Vec<Line<'static>> = options
+            Layout::vertical([Constraint::Length(rows_height), Constraint::Min(1)])
+                .areas(rows_area);
+        let items: Vec<ListItem<'static>> = options
             .iter()
             .enumerate()
             .map(|(index, option)| {
                 let picked = checked.get(index).copied().unwrap_or(false);
                 let mark = if picked { "[x]" } else { "[ ]" };
                 let caret = if index == *cursor { "› " } else { "  " };
-                Line::from(format!("{caret}{mark} {option}"))
+                ListItem::new(format!("{caret}{mark} {option}"))
             })
             .collect();
-        frame.render_widget(Paragraph::new(lines), choices_area);
+        let mut state = ListState::default().with_selected(Some(*cursor));
+        frame.render_stateful_widget(List::new(items), choices_area, &mut state);
         rows_area
     } else {
         rows_area
